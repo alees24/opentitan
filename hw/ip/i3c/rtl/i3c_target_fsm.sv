@@ -122,8 +122,6 @@ module i3c_target_fsm
   output                    rx_desc_wvalid_o,
   output    [DataWidth-1:0] rx_desc_wdata_o,
   input                     rx_desc_wready_i,
-  // TODO: wused/wfull below currently unused.
-  input      [FIFODepthW:0] rx_desc_wused_i,
   input                     rx_desc_wfull_i,
 
   // In-Band Interrupt Descriptor access.
@@ -144,8 +142,6 @@ module i3c_target_fsm
   input                     ibi_rvalid_i,
   input     [DataWidth-1:0] ibi_rdata_i,
   input                     ibi_rempty_i,
-  // TODO: rused currently unused
-  input      [FIFODepthW:0] ibi_rused_i,
 
   // Retrying of NACKed IBIs.
   output                    ibi_nacked_o,
@@ -175,7 +171,7 @@ module i3c_target_fsm
   output                    rxbuf_wvalid_o,
   output    [DataWidth-1:0] rxbuf_wdata_o,
   input                     rxbuf_wready_i,
-  input      [FIFODepthW:0] rxbuf_wavail_i, // TODO: Currently unused.
+  input      [FIFODepthW:0] rxbuf_wavail_i, // TODO: Currently unused; needed to signal to trx.
 
   // Asynchronous Event Queue.
   output                    async_wvalid_o,
@@ -516,15 +512,17 @@ module i3c_target_fsm
 
   // Similarly, we supply data for Direct GET CCCs using another inverting toggle.
   logic prev_txc_toggle;
-  assign txc_toggle_o = ccc_rsp.req_cvalid ^ prev_txc_toggle;
 
   // We want to supply the next data as soon as possible.
   wire ccc_unit_ready = txc_toggle_i ^ prev_txc_toggle;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) prev_txc_toggle <= 1'b0;
-    else if (sw_reset_i) prev_txc_toggle <= 1'b0;
-    else if (enable_i & ccc_rsp.req_cvalid & ccc_unit_ready) prev_txc_toggle <= !prev_txc_toggle;
+    else if (sw_reset_i) begin
+      // Software reset _should_ occur only when the transceiver logic is in reset, but this will
+      // be required if the fallback 'second stage' reset is employed.
+      prev_txc_toggle <= txc_toggle_i;
+    end else if (enable_i & ccc_unit_ready) prev_txc_toggle <= !prev_txc_toggle;
   end
 
   // Steer the DAA properties of the Virtual Target that won internal arbitration onto the first
@@ -535,6 +533,27 @@ module i3c_target_fsm
   wire ccc_daa_steer = (reg_state[TargCR_CCC] == ENTDAA) & daa_targ_valid;
 
   // Direct Read CCC data for all Targets.
+  //
+  // - since the read data is provided combinationally from registers (`i3c_target_ccc`) there is a
+  //   danger of that data being changed by the software driver mid-transfer; this should not really
+  //   happen, but the driver software is a bit of an unknown quantity.
+  // - capture it here when the CCC logic instructs; before the formatting because we're expecting
+  //   `rdata_pq` to be dropped (see `i3c_target_pkg`).
+  logic [MaxTargets-1:0][7:0] ccc_rsp_data_q;
+  // TODO: the`last` signal is intended to become ACK/NACK instead and per-Target, so that read
+  // data length may vary among the Virtual Targets.
+  logic ccc_rsp_last_q;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      ccc_rsp_last_q <= 1'b0;
+      ccc_rsp_data_q <= 'b0;
+    end else if (enable_i & ccc_rsp.req_cvalid) begin
+      ccc_rsp_last_q <= ccc_rsp.req_clast;
+      ccc_rsp_data_q <= ccc_rsp.req_cdata;
+    end
+  end
+
   always_comb begin : drv_txc_data
     // Slices belonging to Virtual Targets that are not present keep this default of zero.
     // Note: we do not support CCC handling in HDR-DDR mode, just SDR modes.
@@ -544,18 +563,18 @@ module i3c_target_fsm
     // - CCC logic returns the DAA information for all of the target because it is known at this
     //   point which will win.
     fmt_data_out(txc_data_o.rdata_nq[0], txc_data_o.rdata_pq[0], txc_data_o.rlast[0],
-                 {8'b0, ccc_rsp.req_cdata[ccc_daa_steer ? daa_targ_id : 'b0]},
-                  1'b0, {1'b0, ccc_rsp.req_clast});
+                 {8'b0, ccc_rsp_data_q[ccc_daa_steer ? daa_targ_id : 'b0]},
+                  1'b0, {1'b0, ccc_rsp_last_q});
 
     // Other channels just carry the regular CCC read data.
     for (int unsigned t = 1; t < NumTargets; t++) begin
       fmt_data_out(txc_data_o.rdata_nq[t], txc_data_o.rdata_pq[t], txc_data_o.rlast[t],
-                   {8'b0, ccc_rsp.req_cdata[t]}, 1'b0, {1'b0, ccc_rsp.req_clast});
+                   {8'b0, ccc_rsp_data_q[t]}, 1'b0, {1'b0, ccc_rsp_last_q});
     end
   end
 
   // A very simple FSM mediates the handling of Common Command Codes (CCCs).
-  typedef enum logic [2:0] {
+  typedef enum logic [3:0] {
     Inactive,
     // TODO(#31337): Idle may imply that the VT has become enabled and shall respond to queues?
     Idle,
@@ -570,6 +589,8 @@ module i3c_target_fsm
     // --- CCC handling ---
     CCC,
     CCC_Tx,
+    CCC_TxHold,
+    CCC_TxDone,
     CCC_Sr,  // repeated start (Sr)
     CCC_P    // stoP
   } state_e;
@@ -578,11 +599,13 @@ module i3c_target_fsm
   state_e state_q, state_d;
   // Index for CCC transmission; we must count the bytes here, whereas for reception the transceiver
   // logic does that for us.
-  logic [3:0] ccc_txd_idx;
+  logic [3:0] ccc_idx_q;
 
-  wire ccc_active  = state_q inside {CCC, CCC_Tx, CCC_Sr, CCC_P};
+  // Invert the toggle when we have CCC data awaiting transmission.
+  assign txc_toggle_o = (state_q == CCC_TxHold) ^ prev_txc_toggle;
+
+  wire ccc_active  = state_q inside {CCC, CCC_Tx, CCC_TxHold, CCC_TxDone, CCC_Sr, CCC_P};
   wire ccc_enabled = enable_i & ccc_active;
-
 
   logic ccc_rready, prv_rready;
 
@@ -605,8 +628,10 @@ module i3c_target_fsm
 
   assign trx_rready_o = ccc_rready | prv_rready;
 
-  // Entering CCC Tx in response to a Direct Read request?
+  // Starting transmission in response to a Direct GET or ENTDAA request?
   logic ccc_tx_start;
+  // Switching from transmission to reception, for ENTDAA read phase?
+  logic ccc_rx_switch;
 
   // Transition to the next state?
   // Note: this is overkill at present since the _trx logic is tracking CCC segments and counting
@@ -619,11 +644,15 @@ module i3c_target_fsm
       PrivXfer: proceed = stop_det_i;  // TODO(#31337): Want to define here what happens w.r.t. Sr?
                                        //  Important e.g., for the legal combination of
                                        //  S | Addr+W | RegAddr | Sr | Addr+R | ReadData | P
+
       // TODO(#31333): Shall likely want error-handling.
-      CCC:      proceed = ccc_tx_start | stop_det_i | rep_start_det_i;
-      CCC_Tx:   proceed = ccc_unit_ready | stop_det_i | rep_start_det_i;
+      CCC:        proceed = ccc_tx_start | stop_det_i | rep_start_det_i;
+      // Keep supplying transmission data until there's we've sent the last unit.
+      CCC_Tx:     proceed = ccc_rsp.req_cvalid | stop_det_i | rep_start_det_i;
+      CCC_TxHold: proceed = ccc_unit_ready | stop_det_i | rep_start_det_i;
+      CCC_TxDone: proceed = ccc_rx_switch | stop_det_i | rep_start_det_i;
       // All other states are immediately responsive.
-      default:  proceed = 1'b1;
+      default:    proceed = 1'b1;
     endcase
   end
 
@@ -636,30 +665,38 @@ module i3c_target_fsm
             default:   state_d = PrivXfer;
           endcase
         end
-      PrivXfer: state_d = Inactive;
-      CCC:      state_d = stop_det_i ? CCC_P  :
-                     rep_start_det_i ? CCC_Sr : CCC_Tx;
-      // TODO(#31333): ENTDAA perhaps requires a transmission back to CCC?
-      CCC_Tx:   state_d = stop_det_i ? CCC_P  :
-                     rep_start_det_i ? CCC_Sr : (ccc_rsp.req_clast ? CCC : CCC_Tx);
-      CCC_Sr:   state_d = CCC;
-      CCC_P:    state_d = Inactive;
-      default:  state_d = Inactive;
+      PrivXfer:   state_d = Inactive;
+      CCC:        state_d = stop_det_i ? CCC_P  :
+                       rep_start_det_i ? CCC_Sr : CCC_TxHold;
+      CCC_Tx:     state_d = stop_det_i ? CCC_P  :
+                       rep_start_det_i ? CCC_Sr : CCC_TxHold;
+      CCC_TxHold: state_d = stop_det_i ? CCC_P  :
+                       rep_start_det_i ? CCC_Sr :
+                        ccc_rsp_last_q ? CCC_TxDone
+                                       : CCC_Tx;
+      CCC_TxDone: state_d = stop_det_i ? CCC_P  :
+                       rep_start_det_i ? CCC_Sr
+                                       : CCC;
+      CCC_Sr:     state_d = CCC;
+      CCC_P:      state_d = Inactive;
+      default:    state_d = Inactive;
     endcase
   end
 
   // Target core state machine.
+  logic ccc_rst_idx;
+  logic ccc_inc_idx;
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      state_q <= Inactive;
-      ccc_txd_idx <= 'b0;
+      state_q   <= Inactive;
+      ccc_idx_q <= 'b0;
     end else if (sw_reset_i) begin
-      state_q <= Inactive;
-      ccc_txd_idx <= 'b0;
-    end else if (enable_i & proceed) begin  // The progress of the state machine is conditional.
-      state_q <= state_d;
-      // We must track the current position within transmitted data, for the CCC decoding to use.
-      ccc_txd_idx <= ccc_tx_start ? 'b1 : (ccc_txd_idx + ccc_unit_ready);
+      state_q   <= Inactive;
+      ccc_idx_q <= 'b0;
+    end else if (enable_i) begin
+      if (proceed) state_q <= state_d;  // The progress of the state machine is conditional.
+      // We must track the current position within the segment/phase, for the CCC decoding to use.
+      ccc_idx_q <= (ccc_rst_idx ? 'b0 : ccc_idx_q) + ccc_inc_idx;
     end
   end
 
@@ -667,18 +704,16 @@ module i3c_target_fsm
   // TODO(#31337): Once basically working, I think we need to re-express this - perhaps with the
   // cooperation of the _trx logic - as additional states to indicate whether we're in a
   // read-prefetching segment, a write segment or a setup segment.
-  wire ccc_rd_prefetch = direct_get(reg_state[TargCR_CCC]) &&
+  wire ccc_rd_prefetch = (direct_get(reg_state[TargCR_CCC]) || reg_state[TargCR_CCC] == ENTDAA) &&
                          (trx_rxd_i.ccc_state inside {CCC_SegAddr, CCC_SegData});
 
+  // Starting transmission of CCC data.
+  // Note: consulted only in `CCC` state.
   assign ccc_tx_start = &{trx_rvalid_i, trx_rxd_i.sr, ccc_rd_prefetch};
 
-  //always_ff @(posedge clk_i or negedge rst_ni) begin
-  //  if (!rst_ni) txc_toggle_o <= 1'b0;
-  //  else if (&{state_q == CCC_Tx, ccc_req.en, txc_toggle_i == txc_toggle_o,
-  //             ccc_rsp.req_cvalid}) begin
-  //    txc_toggle_o <= !txc_toggle_o;
-  //  end
-  //end
+  // Switching from transmission to read (ENTDAA exhibits atypical behavior).
+  // Note: consulted only in `CCC_TxDone` state.
+  assign ccc_rx_switch = &{trx_rvalid_i, !trx_rxd_i.rnw};
 
   // Construction of request to the CCC handling.
   always_comb begin : drv_ccc_req
@@ -688,32 +723,38 @@ module i3c_target_fsm
     // perhaps use _P to retain that information and treat `trx_rvalid_i` the same in
     // each state?
     unique case (state_q)
-      Inactive: ccc_req.en = trx_rvalid_i & (trx_rxd_i.ccc_state == CCC_Setup);
-      CCC:      ccc_req.en = trx_rvalid_i;
-      CCC_Tx:   ccc_req.en = ccc_unit_ready;
+      Inactive:   ccc_req.en = trx_rvalid_i & (trx_rxd_i.ccc_state == CCC_Setup);
+      CCC:        ccc_req.en = trx_rvalid_i;
+      CCC_Tx:     ccc_req.en = 1'b1;
+      CCC_TxDone: ccc_req.en = ccc_rx_switch;
       CCC_Sr,
-      CCC_P:    ccc_req.en = 1'b1;
-      default:  ccc_req.en = 1'b0;
+      CCC_P:      ccc_req.en = 1'b1;
+      default:    ccc_req.en = 1'b0;
     endcase
-    // The transceiver logic has already done the CCC phase and index tracking for us.
-    // TODO(#31337): Presently the Sr and P processing relies on - for example - the idx being
-    //       stable, we may need to capture it, to be certain of the segment/phase length.
-    ccc_req.idx = ccc_rd_prefetch + (trx_rxd_i.ccc_state == CCC_SegData) + trx_rxd_i.ccc_idx[3:0];
+    ccc_req.idx = ccc_idx_q;
     unique case (state_q)
       Inactive,
+      // Setup or Reception of CCC data.
       CCC: begin
         if (trx_rxd_i.sr) begin
           if (ccc_rd_prefetch) begin
             // We must start prefetching the read data before the address has been matched.
             ccc_req.rsn = TargCRsn_TxD;
-            ccc_req.idx = 'b0;
+            ccc_req.idx = 4'h0;
           end else ccc_req.rsn = TargCRsn_Sr;
-        end else ccc_req.rsn = trx_rxd_i.rnw  ? TargCRsn_TxD : TargCRsn_RxD;
+        end else ccc_req.rsn = trx_rxd_i.rnw ? TargCRsn_TxD : TargCRsn_RxD;
       end
-      CCC_Tx: begin
+      // Transmission of CCC data.
+      CCC_Tx, CCC_TxHold: begin
         ccc_req.rsn = TargCRsn_TxD;
-        ccc_req.idx = ccc_txd_idx;
+        ccc_req.idx = ccc_idx_q;
       end
+      CCC_TxDone: begin
+        // First datum is expected at index '1' because index '0' is the address.
+        ccc_req.rsn = ccc_rx_switch ? TargCRsn_RxD : TargCRsn_TxD;
+        ccc_req.idx = 4'h1;
+      end
+      // Single-cycle states.
       CCC_Sr: ccc_req.rsn = TargCRsn_Sr;
       CCC_P:  ccc_req.rsn = TargCRsn_P;
       default: begin end
@@ -725,8 +766,15 @@ module i3c_target_fsm
     // Additional information for the addressing phase (following Sr); the transceiver logic has
     // already done the address matching for us.
     ccc_req.targ_id  = trx_rxd_i.targ_id;
+    ccc_req.targ_set = trx_rxd_i.targ_set & TargPresent;  // Structures use `MaxTargets`.
     ccc_req.is_group = trx_rxd_i.is_group;
   end
+
+  // Reset the data unit index for the start of a phase/segment.
+  assign ccc_rst_idx = state_q inside {Inactive, CCC_TxDone, CCC_Sr, CCC_P};
+  // Increment the data unit index within the current phase/segment.
+  assign ccc_inc_idx = ((state_q == CCC_Tx) & ccc_rsp.req_cvalid) |      // CCC data transmission.
+                       ((state_q inside {Inactive, CCC}) & ccc_req.en);  // CCC data received.
 
   // Diagnostic visibility.
   assign fsm_state_o = 8'(state_q);
@@ -736,26 +784,32 @@ module i3c_target_fsm
     if (!rst_ni) begin
       // Register state is zero-initialized but nothing shall depend upon it; no sw reset required.
       for (int unsigned r = 0; r < TargCR_Count; r++) reg_state[r] <= 'b0;
-    end else if (enable_i & ccc_rsp.reg_we) begin
-      // Update the selected register.
-      reg_state[ccc_rsp.reg_widx] <= ccc_rsp.reg_wdata;
-      // When capturing the CCC or DEFB we also need to modify other state; since this is true for
-      // all Common Command Codes we opt to do it here.
-      unique case (ccc_rsp.reg_widx)
-        TargCR_CCC: begin
-          // Set the initial set of Targets involved in this CCC.
-          // - note that a Broadcast CCC affects only the responsive targets, and the transceiver
-          //   has already determined this for us.
-          reg_state[TargCR_Targets] <= broadcast_ccc(ccc_rsp.reg_wdata) ?
-                                       TargCRWidth'(trx_rxd_i.targ_set) : 'b0;
-          // Declare 'no DEFB' until it is received.
-          reg_state[TargCR_Status][TargStat_HasDEFB] <= 1'b0;
-        end
-        TargCR_DEFB: reg_state[TargCR_Status][TargStat_HasDEFB] <= 1'b1;
-        // Some CCCs need to know whether the address is a Group or an individual Target.
-        TargCR_Targets: reg_state[TargCR_Status][TargStat_IsGroup] <= trx_rxd_i.is_group;
-        default: begin end
-      endcase
+    end else if (enable_i) begin
+      if (ccc_rsp.reg_we) begin
+        // Update the selected register.
+        reg_state[ccc_rsp.reg_widx] <= ccc_rsp.reg_wdata;
+        // When capturing the CCC or DEFB we also need to modify other state; since this is true for
+        // all Common Command Codes we opt to do it here.
+        unique case (ccc_rsp.reg_widx)
+          TargCR_CCC: begin
+            // Set the initial set of Targets involved in this CCC.
+            // - note that a Broadcast CCC affects only the responsive targets, and the transceiver
+            //   has already determined this for us.
+            reg_state[TargCR_Targets] <= broadcast_ccc(ccc_rsp.reg_wdata) ?
+                                         TargCRWidth'(trx_rxd_i.targ_set) : 'b0;
+            // Declare 'no DEFB' until it is received.
+            reg_state[TargCR_Status][TargStat_HasDEFB] <= 1'b0;
+          end
+          TargCR_DEFB: reg_state[TargCR_Status][TargStat_HasDEFB] <= 1'b1;
+          // Some CCCs need to know whether the address is a Group or an individual Target.
+          // TODO(#31337): Nothing uses this presently; _is_ it required?
+          TargCR_Targets: reg_state[TargCR_Status][TargStat_IsGroup] <= trx_rxd_i.is_group;
+          default: begin end
+        endcase
+      end else if (&{trx_rvalid_i, trx_rxd_i.ccc_state == CCC_SegAddr}) begin
+        // Update the Target set, after Sr.
+        reg_state[TargCR_Targets] <= TargCRWidth'(trx_rxd_i.targ_set);
+      end
     end
   end
 
@@ -848,6 +902,8 @@ module i3c_target_fsm
   // `prim_arbiter_fix` awards higher priority to lower-numbered VTs. This will typically mean that
   // lower-numbered VTs receive lower dynamic addresses, but - because IBIs are serialized as a
   // single stream - they are never competing with each other using I3C bus arbitration.
+  //
+  // (See `addr_matching` in i3c_target_trx.).
   prim_arbiter_fixed #(.N(NumTargets), .DW(1), .EnDataPort(0)) u_daa_arb (
     .clk_i  (clk_i),
     .rst_ni (rst_ni),
@@ -1612,12 +1668,11 @@ module i3c_target_fsm
   assign unused_ibi_signals = ^{ibi_tx_complete[1]};
   // - inputs that are not used yet (see the TODOs at their declarations).
   logic unused_fsm_inputs;
-  assign unused_fsm_inputs = ^{rstact_i, bus_avail_i, rx_desc_wused_i, rx_desc_wfull_i,
-                               ibi_rused_i, rxbuf_wavail_i, stby_bcst_wready_i};
+  assign unused_fsm_inputs = ^{rstact_i, bus_avail_i, rx_desc_wfull_i,
+                               rxbuf_wavail_i, stby_bcst_wready_i};
   // - descriptor fields, grants, DAA state and the Virtual Target Detect bit that are not used yet.
   logic unused_fsm_signals;
-  assign unused_fsm_signals = ^{ccc_rsp.inc_idx, ccc_rsp.rst_idx,
-                                tx_desc_curr.tx.data_length, tx_desc_curr.tx.notify,
+  assign unused_fsm_signals = ^{tx_desc_curr.tx.data_length, tx_desc_curr.tx.notify,
                                 tx_desc_curr.tx.reserved, tx_desc_curr.tx.wroc, ibi_unit_data[15:8],
                                 ibi_stat_desc.reserved, ibi_stat_desc.wroc,
                                 ibi_retry_i};

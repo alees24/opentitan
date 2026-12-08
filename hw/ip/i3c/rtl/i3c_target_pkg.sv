@@ -110,13 +110,10 @@ package i3c_target_pkg;
   // - data for all Targets is carried as a single unit to simplify the CDC into the SCL domain.
   typedef struct packed {
     // Read data (from the perspective of the Controller).
+    // TODO(#31337): `rdata_pq` and `rlast[1]` will only be required for HDR-DDR CCC handling.
     logic [MaxTargets-1:0][8:0] rdata_nq;  // Odd-indexed bits of HDR-DDR word, or SDR byte.
     logic [MaxTargets-1:0][8:0] rdata_pq;  // Even-indexed bits; unused for SDR reads.
     logic [MaxTargets-1:0][1:0] rlast;     // 'Last byte' indication for each of the two bytes.
-    // TODO: Proposal for consideration:
-    // - Signaling method; we need to employ Open Drain and arbitration for the 48-bit dynamic
-    //   address...this will be supplied a number of units at a time, and we must retain arb_lost
-    //   from one unit to the next.
   } i3c_targ_trx_txc_t;
 
   // Description of an Arbitration request to the Target transceiver.
@@ -131,8 +128,6 @@ package i3c_target_pkg;
 
   // Type of data unit/event to be actioned by the Target core.
   typedef enum logic [2:0] {
-    // Control flow.
-    TDType_RepStart,
     // HDR-DDR Words.
     TDType_CommandWord,
     TDType_DataWord,
@@ -151,8 +146,8 @@ package i3c_target_pkg;
   //   - target(s) involved; surely we don't need single target ID, target set and address?
   //
   typedef struct packed {
-    // TODO: Fold 'sr' into 'dtype'...see above.
-    logic                   sr;  // Repeated Start has precedence over the other fields.
+    // Indicates that Sr was seen more recently than P.
+    logic                   sr;
     i3c_targ_ccc_state_e    ccc_state;
     logic             [3:0] ccc_idx;
     logic                   rnw;

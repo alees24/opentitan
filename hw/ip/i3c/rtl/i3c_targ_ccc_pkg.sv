@@ -53,34 +53,31 @@ package i3c_targ_ccc_pkg;
 
   // Requests to the Target CCC handling.
   typedef struct packed {
-    // TODO(#31337): Possibly becomes a status flag (`i3c_targ_ccc_flags_e`).
-    logic               rnw;
-    logic               en;
-    i3c_targ_ccc_rsn_e  rsn;
+    // This typically indicates whether the phase/segment is Read or Write, but ENTDAA is unusual
+    // in switching mid-phase (Dynamic Address is written after the device properties are read).
+    logic                  rnw;
+    // Single-cycle strobe for register writes.
+    logic                  en;
+    i3c_targ_ccc_rsn_e     rsn;
     // Index number within the current CCC handling.
     // - this is effectively a local state number that the CCC logic may use,
     //   it will be incremented.
-    logic         [3:0] idx;
+    logic            [3:0] idx;
     // Which of Repeated start (Sr) or Start (S) was mostly received from the Controller?
     // - this allows the CCC logic to ascertain whether the command still being set up, or whether
     //   the frame has progressed to addressing targets/groups.
-    logic               sr;
+    logic                  sr;
     // The byte of data just received from the Controller, if any.
-    logic               re;
-    logic         [7:0] rdata;
+    logic                  re;
+    logic            [7:0] rdata;
     // Addressing information.
-    logic               is_group;
-    logic [TargIDW-1:0] targ_id;
+    logic                  is_group;
+    logic    [TargIDW-1:0] targ_id;
+    logic [MaxTargets-1:0] targ_set;
   } i3c_targ_ccc_req_t;
 
   // Responses from the Target CCC handling.
   typedef struct packed {
-    // Reset or increment state index upon state transition?
-    // - CCC handling may use this to count clock cycles, count states and/or reset the current
-    //   state index as desired.
-    // - Reset takes precedence over increment.
-    logic                       rst_idx;
-    logic                       inc_idx;
     // Register access.
     // - all registers are presented directly to the CCC handling at all times; there is no need
     //   for an explicit read operation.

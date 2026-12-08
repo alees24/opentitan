@@ -165,7 +165,7 @@ module i3c_target_trx
   logic crc5_nq_emit;
   logic crc5_pq_emit;
 
-  // Arbitration requests.
+  // Arbitration requests; Arbitrable Address Headers (i.e., IBI transmission), not ENTDAA.
   logic arb_starting;
   logic arb_ending;    // Ending arbitration, outcome is known.
   // In-Band Interrupt transmission.
@@ -175,6 +175,8 @@ module i3c_target_trx
   // Transmission of Read Data to the Controller.
   logic [8:0] tx_data_nq[NumSDALanes];
   logic [8:0] tx_data_pq[NumSDALanes];
+  // Termination indicator; no more read data after the current unit.
+  logic       tx_rlast;
 
   // Positive-edge data (transmission in HDR-DDR mode, reception in all modes).
   // - we have 9 data bits for each clock edge to support the collection of the lower 18 bits of
@@ -254,7 +256,11 @@ module i3c_target_trx
   // The CCCs SETAASA and SETDASA shall be ignored by targets that already have a dynamic address.
   logic [NumTargets-1:0] targ_ignore_ccc;
   // Some CCCs shall be ignored at all times by all targets because they are unsupported.
-  logic                  ignore_ccc;
+  logic ignore_ccc;
+
+  // The 'IBA/R' phase/segment of ENTDAA Dynamic Address Assignment requires special treatment;
+  // targets shall respond even if they don't have an address.
+  logic entdaa_rdphase;
 
   // Check whether the address matches against any of the configured target descriptions.
   logic            [6:0] addr_recvd;  // Target/Group being addressed.
@@ -262,43 +268,57 @@ module i3c_target_trx
   logic    [TargIDW-1:0] targ_id;     // Individual Target addressed, _NoMatch or _Broadcast.
   logic [MaxTargets-1:0] targ_en;     // Enabled target(s), not necessarily having addresses.
   logic [MaxTargets-1:0] targ_set;    // Set of addressed target(s), valid for Group Addressing too.
+  logic [MaxTargets-1:0] targ_daa;    // Set of enabled target(s) requiring a dynamic address.
   logic                  capture_all; // Capturing all traffic? TODO(#31337): presently unused.
   always_comb begin : addr_matching
+    logic [MaxTargets-1:0] contenders;
+    logic    [TargIDW-1:0] daa_id;
+
     // Disabled targets and those without a valid address shall ignore all traffic; i.e., they do
     // not even receive and respond to broadcast writes. Virtual Targets that this instance does not
-    // implement are excluded from `contenders` - and thus out of every `targ_set` derived from it.
-    logic [MaxTargets-1:0] contenders;
-    contenders = '0;
-    targ_en = '0;
+    // implement are excluded from `contenders`, and thus from any set that derives from it.
+    targ_en    = 'b0;
+    targ_daa   = 'b0;
+    contenders = 'b0;
     for (int unsigned t = 0; t < NumTargets; t++) begin
       targ_en[t]    = targ_dev_i[t].en;
-      contenders[t] = targ_dev_i[t].en & targ_dev_i[t].addr_valid;
+      targ_daa[t]   = targ_dev_i[t].en & !(targ_dev_i[t].addr_valid & targ_dev_i[t].addr_dynamic);
+      contenders[t] = targ_dev_i[t].en &   targ_dev_i[t].addr_valid;
     end
+
     // Test the configured targets in descending order such that the first target has the
     // highest priority in the event of conflict. The first target may be the Standby Controller.
-    targ_id     = TargIDNoMatch;
-    targ_set    = '0;
-    is_group    = 1'b0;
-    capture_all = 1'b0;
+    daa_id   = TargIDNoMatch;
+    targ_id  = TargIDNoMatch;
+    targ_set = 'b0;
     for (int t = NumTargets - 1; t >= 0; t--) begin
+      // The lowest-numbered VT still in need of a Dynamic Address is assigned first
+      // (see `u_daa_arb` in `i3c_target_fsm`).
+      if (targ_daa[t]) daa_id = t;
       if (contenders[t] && addr_recvd == targ_dev_i[t].addr && !targ_ignore_ccc[t]) begin
         targ_id     = TargIDW'($unsigned(t));
         targ_set[t] = 1'b1;
       end
     end
+
     // Respond to the I3C Broadcast Address; this commences I3C Common Command Codes as well as
     // Private Read/Write operations.
+    is_group    = 1'b0;
+    capture_all = 1'b0;
     if (addr_recvd == Addr_Broadcast) begin
-      targ_id  = TargIDBroadcast;
-      targ_set = contenders;  // Enabled, addressable Targets only.
+      // `ENTDAA` is special in that Virtual Targets _without_ a dynamic address must respond, and
+      // the Target Core logic sends us the required read data using the channel from VT0.
+      targ_id  = entdaa_rdphase ? daa_id   : TargIDBroadcast;
+      // Enabled, addressable Targets only, except for ENTDAA read phase.
+      targ_set = entdaa_rdphase ? ('b1 << daa_id) : contenders;
     end else begin
       // Test the group addresses.
       // - as a diagnostic feature, a group address of zero matches against all observed traffic.
       for (int g = NumGroups - 1; g >= 0; g--) begin
         if (grp_addr_i[g].valid &&  // Group configuration valid?
            ((addr_recvd == grp_addr_i[g].addr && !ignore_ccc) || ~|grp_addr_i[g].addr)) begin
-          targ_set = grp_addr_i[g].targets & contenders;
           targ_id  = TargIDNoMatch;
+          targ_set = grp_addr_i[g].targets & contenders;
           is_group = 1'b1;
           capture_all = ~|grp_addr_i[g].addr;
         end
@@ -328,19 +348,25 @@ module i3c_target_trx
   // Is there a CCC Command in progress on the I3C bus?
   wire ccc_command = !(ccc_state_q inside {CCC_Idle, CCC_Private, CCC_IBI, CCC_Setup});
   // A Repeated Start continues a Direct CCC transfer only when one is actually in progress.
-  wire ccc_continues = (ccc_state_q == CCC_Setup && !broadcast_ccc(trans.cmd)) ||
+  // TODO: This needs more serious consideration...
+  wire ccc_continues = (ccc_state_q == CCC_Setup &&
+                        (!broadcast_ccc(trans.cmd) || trans.cmd == ENTDAA)) ||
                        (ccc_state_q inside {CCC_SegAddr, CCC_SegData});
   // Receiving a Common Command Code byte itself?
   wire is_ccc = (ccc_state_q == CCC_Setup) & ~|ccc_idx_q;
   // Is this address header within a CCC segment?
   wire ccc_addr_seg = (ccc_state_q == CCC_SegAddr);
 
+  // Dynamic Address Assignment using ENTDAA?
+  assign entdaa_rdphase = ccc_command & (trans.cmd == ENTDAA);
+
   always_comb begin
     // Some CCCs shall be ignored entirely; unsupported Direct CCCs shall be NACKed.
     // - Note: Broadcast CCCs should not be followed by a non-Broadcast address post-Sr.
     ignore_ccc = (ccc_state_q == CCC_SegAddr) && !supported_direct_ccc(trans.cmd);
     // The CCCs SETAASA and SETDASA shall be ignored by targets that already have a dynamic address
-    // (4.3.7.3.10); the Target(s) shall NACK in this case, which must be done in the transceiver.
+    // (4.3.7.3.10); the Target(s) shall NACK in this case, which must be done here, in the
+    // transceiver.
     for (int unsigned t = 0; t < NumTargets; t++) begin
       targ_ignore_ccc[t] = &{ccc_state_q == CCC_SegAddr, trans.cmd inside {SETAASA, SETDASA},
                              targ_dev_i[t].addr_valid, targ_dev_i[t].addr_dynamic} | ignore_ccc;
@@ -349,8 +375,10 @@ module i3c_target_trx
 
   // Target ID; this is either the unique ID number of a configured Target, or zero, to ensure it
   // can be safely used as an index into all data structures that have `NumTargets` entries.
+  //
+  // Note: when receiving read data for ENTDAA, it is received on the first channel (VT0).
   logic [TargIDW-1:0] sel_targ_id;
-  assign sel_targ_id = (trans.targ_id < NumTargets) ? trans.targ_id : '0;
+  assign sel_targ_id = (trans.targ_id < NumTargets && ~entdaa_rdphase) ? trans.targ_id : '0;
 
   // Read data has been presented in anticipation of HDR-DDR transmission, but it may be collected
   // in SDR mode.
@@ -380,22 +408,24 @@ module i3c_target_trx
   always_comb begin : gen_tx_data
     logic [8:0] data_nq;
     logic [8:0] data_pq;
-    logic rlast;
+    logic [1:0] rlast;
 
     sel_valid = ibi_sending ? trx_avalid_i :
       ((trans.targ_id < NumTargets) & (ccc_command ? trx_ctvalid_i : trx_dvalid_i[sel_targ_id]));
     data_nq = ccc_command ? trx_ctreq_i.rdata_nq[sel_targ_id] : trx_dreq_i[sel_targ_id].rdata_nq;
     data_pq = ccc_command ? trx_ctreq_i.rdata_pq[sel_targ_id] : trx_dreq_i[sel_targ_id].rdata_pq;
-    rlast   = ccc_command ? trx_ctreq_i.rlast[sel_targ_id][0] : trx_dreq_i[sel_targ_id].rlast[0];
+    rlast   = ccc_command ? trx_ctreq_i.rlast[sel_targ_id]    : trx_dreq_i[sel_targ_id].rlast;
 
     // For Arbitrable Address Headers and In-Band Interrupts, we drive SDA on the SCL negedge.
     // For HDR-DDR, odd-indexed bits are SCL-negedge clocked, i.e. including the MSB.
     // For SDR transmission, all bits are transmitted on the SCL negedge.
     tx_data_nq[0] = arb_starting  ? {trx_areq_i.addr, trx_areq_i.ibi, 1'b0} :
      (ibi_sending | ibi_starting) ? trx_areq_i.rdata_nq
-                                  : extract_data_nq(data_nq, data_pq, rlast, ddr_mode);
+                                  : extract_data_nq(data_nq, data_pq, rlast[0], ddr_mode);
     // For HDR-DDR, even-indexed bits are SCL-posedge clocked, i.e. including the LSB.
     tx_data_pq[0] = data_pq;
+    // Termination indicator.
+    tx_rlast = rlast[0] | (ddr_mode & rlast[1]);
   end
 
   logic tx_sdr_ending;
@@ -409,6 +439,14 @@ module i3c_target_trx
     State_ArbCede,  // Ceded bus, or did not contend.
     State_AckAddr,
     State_WaitAck,
+
+    // --- ENTDAA arbitration ---
+    // TODO(#31337): Cede may also mean did not contend, depending on whether we choose to consume
+    // CCC read data even when there are no contenders.
+    State_DAACont,  // Still a contender.
+    State_DAACede,  // Ceded bus.
+    State_RxDA,     // Receive Dynamic Address.
+    State_AckDA,    // Acknowledge acceptance of Dynamic Address.
 
     // --- Single Data Rate (SDR) traffic ---
     State_RxSDR,
@@ -450,20 +488,20 @@ module i3c_target_trx
   // - HDR-DDR Command Word.
   assign addr_recvd = (state_q == State_RxCmdDDR) ? cmd_word.targ_addr
                                                   : sda_pq[0][7:1];  // RnW already captured.
-
+  // Receiving SDR data (single clock edge).
+  wire rx_sdr =  state_q inside {State_ArbCont, State_ArbCede, State_RxSDR, State_RxDA};
   // Transmitting during arbitration phase?
-  wire tx_arb = (state_q == State_ArbCont);
+  wire tx_arb =  state_q inside {State_ArbCont, State_DAACont};
   // Transmitting in SDR mode?
   wire tx_sdr = (state_q == State_TxSDR);
-
   // Receiving data on both clock edges?
-  wire rx_ddr = state_q inside {State_RxCmdDDR, State_RxPreDDR, State_RxDataDDR, State_RxCRCDDR,
-                                State_RxRsvdDDR};
+  wire rx_ddr =  state_q inside {State_RxCmdDDR, State_RxPreDDR, State_RxDataDDR, State_RxCRCDDR,
+                                 State_RxRsvdDDR};
   // Transmitting data on both clock edges?
-  wire tx_ddr = state_q inside {State_TxPreDDR, State_TxDataDDR, State_TxCRCDDR, State_TxNACKDDR};
+  wire tx_ddr =  state_q inside {State_TxPreDDR, State_TxDataDDR, State_TxCRCDDR, State_TxNACKDDR};
 
   // ACK received from the Controller?
-  wire ack_recvd = !sda_i[0];
+  wire ack_recvd = !sda_pq[0][0];
 
   // Starting to transmit the data payload of an In-Band Interrupt.
   assign ibi_starting = (state_q == State_WaitAck) & ack_recvd;  // Request ACKed by Controller.
@@ -523,10 +561,8 @@ module i3c_target_trx
 
   // -----------------------------------------------------------------------------------------------
 
-  // There are two reasons for detecting a mismatch between the observed SDA state and the SDA
-  // state that we are trying to achieve:
-  // - Arbitrable Address headers; we may have lost the arbitration.
-  // - Contention on the SDA line, which we need to detect in order to invoke recovery procedures.
+  // Detect contention on the SDA line, which we need to detect in order to invoke recovery
+  // procedures; excludes arbitration loss during Arbitrable Address Headers and ENTDAA read phases.
   logic sda_mismatch;
 
   logic [3:0] started;
@@ -540,11 +576,25 @@ module i3c_target_trx
   wire stopping     = stop_det          & !started[2];
   wire hdr_restart  = hdr_restart_det_i & !started[3];
 
+  // Remember whether this is the last unit to be transmitted. 
+  // TODO(#31337): this will be important in signaling outcomes to the Target Core.
+  logic tx_last_unit;
+  always_ff @(posedge scl_ni or negedge rst_ni) begin
+    if (!rst_ni) tx_last_unit <= 1'b0;
+    else if (sda_nq_load) tx_last_unit <= tx_rlast;
+  end
+
+  // --- Arbitrable Address Header ---
   assign arb_starting = starting & arb_reqd;
   // If we've reached the transition to the last bit and still not lost, we've won arbitration;
   // see whether the Controller sends an ACK. It can be the case that both parties 'win' when an
   // attempted Private Read from a Target coincides with it attempting to send an IBI (4.3.2.2.3).
   assign arb_ending   = (state_q == State_ArbCont) & (arb_lost | penult_bit);
+
+  // --- Dynamic Address Assignment (ENTDAA) arbitration ---
+  wire   daa_last_bit = last_bit & tx_last_unit;
+  assign daa_starting = &{state_q == State_AckAddr, entdaa_rdphase, trans.rnw};
+  assign daa_ending   = (state_q == State_DAACont) & (arb_lost | daa_last_bit);
 
   // Release the bus when we are entering a passive state and awaiting an event, e.g., because this
   // frame is not for us, the bus is switching to an unsupported mode, or an error has occurred.
@@ -562,17 +612,23 @@ module i3c_target_trx
   assign tx_sdr_ending = ~&{sda_nq[0][8], sda_i[0], tx_avail};
 
   // Starting transmission of a new _data unit_?
-  wire tx_unit_start = &{tx_avail, trans.rnw, last_bit,
-                       |{state_q inside {State_AckAddr, State_RxCmdDDR, State_TxDataDDR},
-                         state_q == State_TxSDR & !tx_sdr_ending}};
+  wire tx_unit_start  = &{tx_avail, trans.rnw, last_bit,
+                        |{state_q == State_AckAddr,
+                          state_q inside {State_RxCmdDDR, State_TxDataDDR},  // DDR
+                          state_q == State_TxSDR & !tx_sdr_ending}};         // SDR
+  // - DAA requires special handling; we're still collecting CCC data but may cease transmission.
+  wire daa_unit_start = &{tx_avail, trans.rnw, last_bit,
+                          state_q inside {State_DAACont, State_DAACede} & !tx_last_unit};  // ENTDAA
+
   // Starting to transmit a data unit as part of a Private or Direct Read operation?
   wire rd_starting = tx_unit_start & ~ibi_starting;
+  // ... or IBI payload transmission?
   wire tx_starting = rd_starting | ibi_starting;
 
   // Ending transmission of the current data unit (Note: may also be starting another).
   wire tx_ending = last_bit & |{state_q inside {State_AckAddr, State_TxCRCDDR},
                                 state_q == State_TxSDR & tx_sdr_ending};
-  assign sda_nq_load = arb_starting | tx_starting;
+  assign sda_nq_load = arb_starting | tx_starting | daa_unit_start;
 
   // SCL-positive shift register must be loaded, shifted etc. a half-cycle later for HDR-DDR.
   logic sda_pq_mismatch;
@@ -595,6 +651,7 @@ module i3c_target_trx
   // There are `tx_supply` and `rx_sample` signals available already; these may be useful.
   // Perhaps we can also disable the shifter if we're ignoring traffic, e.g. communication with
   // other targets or HDR modes that we don't understand.
+  // Also, be aware that some of the SDR _tx_ logic relies upon `pq` sampling (`ack_recvd`).
   assign sda_pq_shift = 1'b1;
   assign sda_nq_shift = 1'b1;
 
@@ -623,7 +680,12 @@ module i3c_target_trx
     unique case (targ_id)
       // Group Addresses and the I3C Broadcast Address support only Writes.
       TargIDNoMatch:   ack_addr = !sda_i[0] & |targ_set;  // Only Writes to addressed Targets.
-      TargIDBroadcast: ack_addr = !sda_i[0] & |targ_en;   // Only Writes to enabled Targets.
+      TargIDBroadcast: begin
+        // TODO(#31337): We must exclude from ENTDAA any Hot-Joining Targets that are enabled but
+        // have not yet emitted at least one Hot-Join Request (4.3.5).
+        ack_addr = entdaa_rdphase ? ( sda_i[0] & |targ_daa)  // Only Reads from DAA contenders.
+                                  : (!sda_i[0] & |targ_en);  // Only Writes to enabled Targets.
+      end
       // TODO(#31337): We need an indication here of whether a Virtual Target may commence a
       // a _Private Write_ transfer, so that we may ACK/NACK appropriately. This is distinct from
       // CCC traffic and shall reflect _certainty_ that a Rx Descriptor and at least one DWORD may
@@ -643,6 +705,9 @@ module i3c_target_trx
   // Driver conflict on SDA line, including any mismatch detected during the preceding clock phase
   // (important for HDR-DDR).
   wire sda_conflict = sda_pq_mismatch | sda_mismatch;
+
+  // When receiving the Dynamic Address in an ENTDAA assignment, we must check the received parity.
+  logic parity_match_da;
 
   // Detection of Error Type TE0 (4.3.8.1.1).
   // - these signals are presented as level-sensitive signals into the IP clock domain which is more
@@ -692,14 +757,26 @@ module i3c_target_trx
                                                         : State_ArbCont);  // Still contending.
         State_ArbCede: state_d = penult_bit ? (ack_addr ? State_AckAddr : State_WaitSrP)
                                             : State_ArbCede;
-        // The Active Controller's ACK/NACK of an Arbitrable Address Header is sampled on the rising
-        // edge within the ACK bit. On the addressed-target path we drive that bit low ourselves, so
-        // the same test covers both cases and also catches a driver conflict on the ACK bit.
-        State_AckAddr: state_d = sda_pq[0][0] ? State_WaitSrP
-                                              : (trans.rnw ? State_TxSDR : State_RxSDR);
+        // When we are ACKnowledging by driving SDA low, catch any driver conflict before
+        // proceeding.
+        State_AckAddr: state_d = sda_pq[0][0] ? State_WaitSrP :
+                                    trans.rnw ? (entdaa_rdphase ? State_DAACont : State_TxSDR)
+                                              : State_RxSDR;
         // Awaiting a response from the Active Controller to an IBI request.
+        // - we sampled the ACK/NACK response on the SCL rising edge (`ack_recvd`).
         // - if accepted (ACK rather than NACK) we may proceed to transmit any payload bytes.
         State_WaitAck: state_d = (ack_recvd & ibi_data_is_mdb) ? State_TxSDR : State_WaitSrP;
+
+        // --- Arbitration phase of ENTDAA handling ---
+        // - when driving out Target properties into the ENTDAA arbitration phase (PID, BCR, DCR),
+        //   we keep pulling the data from the Target core; just stop driving if/when we lose.
+        State_DAACont: state_d = arb_lost ? (daa_last_bit ? State_WaitSrP : State_DAACede)
+                                          : (daa_last_bit ? State_RxDA    : State_DAACont);
+        // TODO: Decide on DAACede behaviour (see state enumeration above).
+        State_DAACede: state_d = daa_last_bit ? State_WaitSrP : State_DAACede;
+        State_RxDA:    state_d = last_bit ? (parity_match_da ? State_AckDA : State_WaitSrP)
+                                          : State_RxDA;
+        State_AckDA:   state_d = State_WaitSrP;
 
         // --- Receiving in SDR mode ---
         State_RxSDR: begin
@@ -775,165 +852,172 @@ module i3c_target_trx
       trans.targ_id   <= TargIDNoMatch;
       ccc_state_q     <= CCC_Idle;
       ccc_idx_q       <= '0;
+    // TODO: Resolve the `continues` case, if it's appropriate!
+    end else if (starting || stopping || (rep_starting && !ccc_continues)) begin
+      // CCC has ended, or was never in progress.
+      trans.cmd       <= '0;
+      trans.targ_id   <= TargIDNoMatch;
+      trans.has_defb  <= 1'b0;
+      ccc_state_q     <= CCC_Idle;
+      ccc_idx_q       <= '0;
+    end else if (rep_starting | hdr_restart) begin
+      // Next phase of Direct CCC may address another Target/Group.
+      ccc_state_q <= CCC_SegAddr;
+      ccc_idx_q   <= '0;
     end else begin
-      // TODO(#31337): Need to check that these conditions become appropriately deasserted.
-      if (starting || stopping || (rep_starting && !ccc_continues)) begin
-        // CCC has ended, or was never in progress.
-        trans.cmd       <= '0;
-        trans.targ_id   <= TargIDNoMatch;
-        trans.has_defb  <= 1'b0;
-        ccc_state_q     <= CCC_Idle;
-        ccc_idx_q       <= '0;
-      end else if (rep_starting | hdr_restart) begin
-        // Next phase of Direct CCC may address another Target/Group.
-        ccc_state_q <= CCC_SegAddr;
-        ccc_idx_q   <= '0;
-      end else begin
-        // Capture important data because `sdr_payload` or `ddr_payload` is available, but do _not_
-        // commit to a state change at this point because the parity has not been checked.
-        if (penult_bit) begin
-          unique case (state_q)
-            State_ArbCont: begin
-              // We now have a verdict on whether arbitration was won when attempting to send an
-              // IBI. The attributes of the arbitration request have already been validated in the
-              // core logic and may be trusted here.
-              trans.targ_id   <= arb_lost ? targ_id  : trx_areq_i.targ_id;
-              trans.targ_set  <= arb_lost ? targ_set : ('b1 << trx_areq_i.targ_id);
-              trans.is_group  <= is_group & ~arb_lost;
-              trans.addr      <= arb_lost ? addr_recvd : trx_areq_i.addr;
-              trans.rnw       <= sdr_payload[0] | ~arb_lost;
-            end
+      // Capture important data because `sdr_payload` or `ddr_payload` is available, but do _not_
+      // commit to a state change at this point because the parity has not been checked.
+      if (penult_bit) begin
+        unique case (state_q)
+          State_ArbCont: begin
+            // We now have a verdict on whether arbitration was won when attempting to send an
+            // IBI. The attributes of the arbitration request have already been validated in the
+            // core logic and may be trusted here.
+            trans.targ_id   <= arb_lost ? targ_id  : trx_areq_i.targ_id;
+            trans.targ_set  <= arb_lost ? targ_set : ('b1 << trx_areq_i.targ_id);
+            trans.is_group  <= is_group & ~arb_lost;
+            trans.addr      <= arb_lost ? addr_recvd : trx_areq_i.addr;
+            trans.rnw       <= sdr_payload[0] | ~arb_lost;
+          end
 
-            State_ArbCede: begin
-              trans.targ_id   <= targ_id;
-              trans.targ_set  <= targ_set;
-              trans.is_group  <= is_group;
-              trans.addr      <= addr_recvd;
-              trans.rnw       <= sdr_payload[0];
-            end
+          State_ArbCede: begin
+            trans.targ_id   <= targ_id;
+            trans.targ_set  <= targ_set;
+            trans.is_group  <= is_group;
+            trans.addr      <= addr_recvd;
+            trans.rnw       <= sdr_payload[0];
+          end
 
-            State_RxSDR:
-              unique case (ccc_state_q)
-                CCC_Setup:
-                  unique case (ccc_idx_q)
-                    4'd0: trans.cmd <= sdr_payload;          // The Common Command Code.
-                    4'd1: if (ccc_has_defb(trans.cmd)) begin // Only CCCs that actually define one.
-                      trans.defb     <= sdr_payload;
-                      trans.has_defb <= 1'b1;
-                    end
-                    default: begin end // Payload bytes have no impact on the transfer state.
-                  endcase
-                default: begin end
-              endcase
-
-            State_RxCmdDDR:
-              unique case (ccc_state_q)
-                CCC_Idle: begin
-                  // Target ID here determines whether this is CCC framing or a Private transfer.
-                  // - I3C Broadcast Address: CCC framing.
-                  // - Other: Private Transfer (Group/Target).
-                  trans.targ_id   <= targ_id;
-                  trans.targ_set  <= targ_set;
-                  trans.is_group  <= is_group;
-                  trans.addr      <= addr_recvd;
-                  trans.rnw       <= ddr_payload[15];
-                  // Capture the command for Private Read/Write, includes R/nW bit.
-                  trans.cmd       <= ddr_payload[15:8];
-                end
-                CCC_Setup: begin
-                  // Common Command Code; bit 15 indicates Direct (1) rather than Broadcast (0).
-                  trans.cmd     <= ddr_payload[15:8];
-                end
-                CCC_SegAddr: begin
-                  // A Broadcast address here signals termination of the previous CCC and
-                  // commencement of a new CCC transfer.
-                  if (cmd_word.targ_addr == Addr_Broadcast && cmd_word.rnw) begin
-                    ccc_state_q <= CCC_Setup;
+          State_RxSDR:
+            unique case (ccc_state_q)
+              CCC_Setup:
+                unique case (ccc_idx_q)
+                  4'd0: trans.cmd <= sdr_payload;          // The Common Command Code.
+                  4'd1: if (ccc_has_defb(trans.cmd)) begin // Only CCCs that actually define one.
+                    trans.defb     <= sdr_payload;
+                    trans.has_defb <= 1'b1;
                   end
-                end
-                default: begin end
-              endcase
-
-            State_RxDataDDR:
-              unique case (ccc_state_q)
-                CCC_Setup: begin
-                  // Capture the Common Command Code and Defining Byte, if any.
-                  trans.cmd   <= ddr_payload[15:8];
-                  trans.defb  <= ddr_payload[7:0];
-                end
-                CCC_SegAddr: begin
-                  trans.rnw       <= cmd_word.rnw;
-                  trans.targ_id   <= targ_id;
-                  trans.targ_set  <= targ_set;
-                  trans.is_group  <= is_group;
-                  trans.addr      <= addr_recvd;
-                end
-                default: begin end
-              endcase
-
-            default: begin end
-          endcase
-        end
-
-        // Confirm validity of received data and perform state transition.
-        if (last_bit) begin
-          unique case (state_q)
-            // ACK/NACK received for In-Band Interrupt arbitration attempt.
-            // - a NACK may result from the Active Controller having been configured to reject the
-            //   IBI type in question from the sending target, or it may result from a collision
-            //   with the Controller's attempt to perform a Private Read/Write transfer (4.3.2.2.3).
-            State_WaitAck: ccc_state_q <= ack_recvd ? CCC_IBI : CCC_Idle;
-
-            State_AckAddr: begin
-              if (trans.targ_id == TargIDBroadcast && !trans.rnw) begin
-                ccc_state_q <= CCC_Setup;
-              end else begin
-                // Next segment/phase within the same CCC transfer?
-                unique case (ccc_state_q)
-                  CCC_SegAddr: ccc_state_q <= CCC_SegData;
-                  default:     ccc_state_q <= CCC_Private;
+                  default: begin end // Payload bytes have no impact on the transfer state.
                 endcase
+              default: begin end
+            endcase
+
+          State_RxCmdDDR:
+            unique case (ccc_state_q)
+              CCC_Idle: begin
+                // Target ID here determines whether this is CCC framing or a Private transfer.
+                // - I3C Broadcast Address: CCC framing.
+                // - Other: Private Transfer (Group/Target).
+                trans.targ_id   <= targ_id;
+                trans.targ_set  <= targ_set;
+                trans.is_group  <= is_group;
+                trans.addr      <= addr_recvd;
+                trans.rnw       <= ddr_payload[15];
+                // Capture the command for Private Read/Write, includes R/nW bit.
+                trans.cmd       <= ddr_payload[15:8];
               end
-              ccc_idx_q <= '0;
-            end
+              CCC_Setup: begin
+                // Common Command Code; bit 15 indicates Direct (1) rather than Broadcast (0).
+                trans.cmd <= ddr_payload[15:8];
+              end
+              CCC_SegAddr: begin
+                // A Broadcast address here signals termination of the previous CCC and
+                // commencement of a new CCC transfer.
+                if (cmd_word.targ_addr == Addr_Broadcast && cmd_word.rnw) begin
+                  ccc_state_q <= CCC_Setup;
+                end
+              end
+              default: begin end
+            endcase
 
-            State_RxSDR: begin
-              unique case (ccc_state_q)
-                CCC_Setup:
-                  // ENTHDRx CCCs do not follow the normal pattern; no Sr expected.
-                  if (enthdr_det) ccc_state_q <= CCC_Idle;
-                  else ccc_idx_q <= ccc_idx_q + ~&ccc_idx_q;
-                CCC_SegAddr: begin
-                  if (|trans.targ_set) begin
-                    ccc_state_q <= CCC_SegData;
-                    ccc_idx_q <= 'b0;
-                  end else ccc_idx_q <= ccc_idx_q + ~&ccc_idx_q;
-                end
-                CCC_SegData: ccc_idx_q <= ccc_idx_q + ~&ccc_idx_q;
-                default: begin end
-              endcase
-            end
+          State_RxDataDDR:
+            unique case (ccc_state_q)
+              CCC_Setup: begin
+                // Capture the Common Command Code and Defining Byte, if any.
+                trans.cmd   <= ddr_payload[15:8];
+                trans.defb  <= ddr_payload[7:0];
+              end
+              CCC_SegAddr: begin
+                trans.rnw       <= cmd_word.rnw;
+                trans.targ_id   <= targ_id;
+                trans.targ_set  <= targ_set;
+                trans.is_group  <= is_group;
+                trans.addr      <= addr_recvd;
+              end
+              default: begin end
+            endcase
 
-            State_RxCmdDDR: begin
+          default: begin end
+        endcase
+      end
+
+      // Confirm validity of received data and perform state transition.
+      if (last_bit) begin
+        unique case (state_q)
+          // ACK/NACK received for In-Band Interrupt arbitration attempt.
+          // - a NACK may result from the Active Controller having been configured to reject the
+          //   IBI type in question from the sending target, or it may result from a collision
+          //   with the Controller's attempt to perform a Private Read/Write transfer (4.3.2.2.3).
+          State_WaitAck: ccc_state_q <= ack_recvd ? CCC_IBI : CCC_Idle;
+
+          State_AckAddr: begin
+            if (trans.targ_id == TargIDBroadcast && !trans.rnw) begin
+              ccc_state_q <= CCC_Setup;
+            end else begin
+              // Next segment/phase within the same CCC transfer?
               unique case (ccc_state_q)
-                CCC_Idle: begin
-                  // Note: HDR-DDR CCC framing is not yet supported; the Indicator Word is treated
-                  // as a Private transfer. `trans.targ_id` (not the stale combinational `targ_id`)
-                  // is the correct test to use for future implementations - see 6.2.3.3.1.1.
-                  ccc_state_q <= CCC_Private;
-                end
-                CCC_Setup: begin
-                  ccc_idx_q   <= ccc_idx_q + 'b10;
-                  ccc_state_q <= CCC_SegAddr;
-                end
                 CCC_SegAddr: ccc_state_q <= CCC_SegData;
-                default: begin end
+                default:     ccc_state_q <= CCC_Private;
               endcase
             end
+            ccc_idx_q <= '0;
+          end
 
-            default: begin end
-          endcase
-        end
+          State_DAACont: begin
+            if (tx_last_unit & ~arb_lost) begin
+              // ENTDAA is exceptional in switching from reading to writing mid-phase;
+              // (Figure 17). Following the reading of device properties, the Active Controller
+              // transmits the Dynamic Address and Parity before awaiting an ACK/NACK response.
+              trans.rnw <= 1'b0;
+            end
+          end
+
+          State_RxSDR: begin
+            unique case (ccc_state_q)
+              CCC_Setup:
+                // ENTHDRx CCCs do not follow the normal pattern; no Sr expected.
+                if (enthdr_det) ccc_state_q <= CCC_Idle;
+                else ccc_idx_q <= ccc_idx_q + ~&ccc_idx_q;
+              CCC_SegAddr: begin
+                if (|trans.targ_set) begin
+                  ccc_state_q <= CCC_SegData;
+                  ccc_idx_q <= 'b0;
+                end else ccc_idx_q <= ccc_idx_q + ~&ccc_idx_q;
+              end
+              CCC_SegData: ccc_idx_q <= ccc_idx_q + ~&ccc_idx_q;
+              default: begin end
+            endcase
+          end
+
+          State_RxCmdDDR: begin
+            unique case (ccc_state_q)
+              CCC_Idle: begin
+                // Note: HDR-DDR CCC framing is not yet supported; the Indicator Word is treated
+                // as a Private transfer. `trans.targ_id` (not the stale combinational `targ_id`)
+                // is the correct test to use for future implementations - see 6.2.3.3.1.1.
+                ccc_state_q <= CCC_Private;
+              end
+              CCC_Setup: begin
+                ccc_idx_q   <= ccc_idx_q + 'b10;
+                ccc_state_q <= CCC_SegAddr;
+              end
+              CCC_SegAddr: ccc_state_q <= CCC_SegData;
+              default: begin end
+            endcase
+          end
+
+          default: begin end
+        endcase
       end
     end
   end
@@ -942,7 +1026,8 @@ module i3c_target_trx
   wire transmitting = |{tx_arb, tx_sdr, tx_ddr};
   wire tx_supply = transmitting;
   // Sample the current state of SDA?
-  wire rx_sample = rx_ddr || (state_q inside {State_ArbCont, State_ArbCede, State_RxSDR});
+  wire rx_sample = rx_ddr | rx_sdr;
+  // Serial<->parallel buffers are shifted when transmitting and/or sampling.
   wire buf_shift = tx_supply | rx_sample;
 
   // Bit pair used to update the parity and CRC-5 calculations.
@@ -967,10 +1052,12 @@ module i3c_target_trx
   // is the XOR of all received data bits, XORed with '1'.
   assign parity_sdr = parity_q[0];
   // Parity has no history from one data unit to the next, so we just need to initialize it on the
-  // first data bit (SDR) or bit pair (HDR-DDR) of each word; both arrive at `bit_idx` == 8.
-  assign init_parity = bit_idx[3];  // Init when bit_idx >= 8, since it's simpler and harmless.
+  // first data bit (SDR) or bit pair (HDR-DDR) of each word (both arrive at `bit_idx` == 8),
+  // or the ENTDAA Dynamic Address which is just 8 bits (`bit_idx` == 7).
+  assign init_parity = (state_q == State_RxDA) ? &bit_idx[2:0]  // Only 8 bits in ENTDAA Dyn Addr.
+                                               :  bit_idx[3];   // Init when bit_idx >= 8.
   assign upd_parity = data_bit & (state_q inside {State_RxCmdDDR, State_RxDataDDR, State_TxDataDDR,
-                                                  State_RxSDR});
+                                                  State_RxSDR, State_RxDA});
 
   // CRC-5 calculated on received/transmitted data.
   logic init_crc, upd_crc;
@@ -995,6 +1082,13 @@ module i3c_target_trx
   wire parity_match_sdr = (sda_pq[0][0] == parity_sdr);
   wire parity_check_sdr = (state_q == State_RxSDR) && last_bit;
   wire parity_error_sdr = parity_check_sdr && !parity_match_sdr;
+
+  // The Dynamic Address assigned by ENTAA needs to be parity-checked also.
+  // - we need to determine whether to ACK/NACK in response.
+  assign parity_match_da = (sda_pq[0][0] == parity_q[0]);  // TODO: This is the same as `_sdr`.
+  // TODO: This should be reported somewhere, if only as a queued Async Event.
+  // wire parity_check_da = (state_q == State_RxDA) && last_bit;
+  // wire parity_error_da = parity_check_da & !parity_match_da;
 
   wire crc5_match = ({sda_pq[0][2], sda_nq[0][1], sda_pq[0][1],
                       sda_nq[0][0], sda_pq[0][0]} == crc5_q);
@@ -1034,7 +1128,9 @@ module i3c_target_trx
           // interrupted by HDR Restart/Exit.
           State_RxCRCDDR,
           State_TxCRCDDR:  bit_idx <= BitW'('d9);
-          default:         bit_idx <= BitW'('d8);
+          State_RxDA:      bit_idx <= BitW'('d0);  // ACK of ENTDAA Dynamic Address.
+          default:         bit_idx <= entdaa_rdphase ? BitW'('d7)   // ENTDAA PID, BCR, DCR, DA.
+                                                     : BitW'('d8);  // SDR traffic is the default.
         endcase
       end else begin
         bit_idx   <= bit_idx - BitW'(buf_shift);
@@ -1061,10 +1157,12 @@ module i3c_target_trx
       // Entering a passive state, awaiting a significant event.
       sda_pp_en_nq  <= 1'b0;
       sda_od_en_nq  <= 1'b0;
-    end else if (arb_starting | arb_ending | send_ack) begin
-      // Starting/ending arbitration or Acknowledging SDR address.
+    end else if (|{arb_starting, arb_ending, daa_starting, daa_ending, send_ack}) begin
+      // Starting/ending arbitration or Acknowledging receipt:
+      // - Arbitrable Address Header.
+      // - Dynamic Address Assignment with ENTDAA.
       sda_pp_en_nq  <= 1'b0;
-      sda_od_en_nq  <= arb_starting | send_ack;
+      sda_od_en_nq  <= |{arb_starting, daa_starting, send_ack};
     end else if (tx_starting | tx_ending) begin
       // Starting/ending push-pull transmission of data.
       sda_pp_en_nq  <= tx_starting;
@@ -1111,9 +1209,11 @@ module i3c_target_trx
 
     // Use the toggle mismatch to determine the clock phase, observing that in SDR mode only the
     // SCL-negedge bits are used (`sda_nq`).
+    //
     // Start requests - which occur only during the Bus Idle condition, so the transceiver is
     // inactive - must lower SDA to prompt the Active Controller. This is done through `sreq_sda_i`,
-    // driven from i3c_targ_start_req, which gets wired-ANDed onto the bus drive value below.
+    // driven from `i3c_targ_start_req`, which gets wire-ANDed onto into the SDA output.
+    //
     // Both the resulting Start condition and the Active Controller starting to clock SCL in
     // response cause the transceiver to become active, but it has no knowledge of the data that is
     // supposed to go onto the bus due to the CDC delay. Therefore, i3c_targ_start_req must drive
@@ -1177,26 +1277,26 @@ module i3c_target_trx
     end
   end
 
+  // Are we trying to drive SDA ourselves?
+  // Note: this is our internal knowledge of whether we are driving onto SDA, not whether the
+  //       external output driver is enabled; for a Virtual Open Drain signaling the output driver
+  //       itself is disabled for Open Drain '1'.
+  assign sda_driven = scl_i ? (sda_pp_en_pq | sda_od_en_pq) : (sda_pp_en_nq | sda_od_en_nq);
+
   // Detection of conflict on the SDA line; this detects driver conflict with another device, but
   // we must be careful to ignore arbitration loss.
-  if (DrvSeparatedEn) begin : gen_sda_driven_sep_drv
-    assign sda_driven = (bus_drv_o.sda_pp_en | bus_drv_o.sda_od_en);
-  end else begin : gen_sda_driven_vod_drv
-    assign sda_driven = bus_drv_o.sda_en;
-  end
-  assign sda_mismatch = &{state_q != State_ArbCont, sda_driven, sda_i != bus_drv_o.sda[0]};
+  assign sda_mismatch = &{state_q != State_ArbCont, state_q != State_DAACont, sda_driven,
+                          sda_i != bus_drv_o.sda[0]};
 
-  // -------------------------------- Response to Target core --------------------------------------
+  // -------------------------------- Responses to Target core -------------------------------------
 
-  // TODO(#31337): Request/response interface is incomplete at present; just capture the received
-  // word here for checking.
   for (genvar t = 0; t < NumTargets; t++) begin : gen_dready
     assign trx_dready_o[t] = &{rd_starting, t == trans.targ_id, ~ccc_command, ~ibi_sending};
   end
-  // TODO(#31337): Re Direct GET read data:
+
   // Note: we consume data from all targets rather than the specific one that is transmitting
   // because this is easier than trying to retract the data later. Also, the target count is low.
-  assign trx_ctready_o = rd_starting & ccc_command;
+  assign trx_ctready_o = (rd_starting | daa_unit_start) & ccc_command;
 
   // Signaling mode, such that the core knows how much of the presented read data each
   // `trx_dready_o`/`trx_ctready_o` pulse is valid (two bytes for HDR-DDR, one byte for SDR).
@@ -1204,15 +1304,18 @@ module i3c_target_trx
 
   // We want to warn the FSM as soon as possible that prefetched read data is required.
   // TODO(#31337): Rename, and give more thought to the introduction of a suitable state encoding.
-  wire rxd_sr = &{ccc_state_q == CCC_SegAddr, direct_get(trans.cmd), bit_idx == BitW'('d8)};
+  wire rxd_sr = &{ccc_state_q == CCC_SegAddr, direct_get(trans.cmd) || trans.cmd == ENTDAA,
+                  bit_idx == BitW'('d8)};
 
   // Under-construction response to the FSM logic.
+  // TODO(#31337): Received data/response interface is incomplete at present; we need to signal
+  // captured data, outcome of any Private Read/Write Transfer and IBI transmission outcome.
   i3c_targ_trx_rxd_t rxd;
   always_comb begin
     rxd = '0;
     // TODO(#31337): It seems quite likely that we want a simplified encoding here:
     //  setup, sr, segaddr, segread, segwrite.
-    rxd.sr        = (ccc_state_q == CCC_SegAddr) & direct_get(trans.cmd);
+    rxd.sr        = (ccc_state_q == CCC_SegAddr) & (direct_get(trans.cmd) || trans.cmd == ENTDAA);
     rxd.ccc_state = ccc_state_q;
     rxd.ccc_idx   = ccc_idx_q;
     rxd.rnw       = trans.rnw;
@@ -1238,18 +1341,23 @@ module i3c_target_trx
       end
       State_RxCRCDDR: rxd.dtype = TDType_CRCWord;
       default: begin
+        // For SDR write transfer, this transfers the _data bits_, not the T-bit parity.
+        // For ENTDAA only bits [6:0] are valid, and hold the assigned address.
         rxd.wdata[7:0] = sdr_payload;
         rxd.dtype = TDType_SDRBytes;
       end
     endcase
   end
 
+  // We must check the parity of the ENTDAA Dynamic Address before forwarding it to the core.
+  wire rxd_entdaa_da = &{state_q == State_RxDA, penult_bit | (last_bit & parity_match_da)};
+
   // TODO(#31337): Very much need to nail down what gets passed to the FSM. Perhaps the FSM should
   // have the responsibility, we just tell it the extra state above.
   wire rxd_reqd = |{state_q inside {State_RxSDR, State_RxCmdDDR, State_RxDataDDR, State_RxCRCDDR},
                     (ccc_state_q == CCC_SegAddr &&  // Address required.
                      state_q inside {State_ArbCont, State_ArbCede, State_AckAddr}),
-                    rxd_sr};
+                    rxd_entdaa_da, rxd_sr};
 
   always_ff @(posedge scl_ni or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -1281,8 +1389,7 @@ module i3c_target_trx
     unused_targ_dev = 1'b0;
     for (int unsigned t = 0; t < NumTargets; t++) begin
       unused_targ_dev ^= ^{targ_dev_i[t].en_early_crc, targ_dev_i[t].en_write_nack,
-                           targ_dev_i[t].en_write_term, trx_dreq_i[t].rlast[1],
-                           trx_ctreq_i.rlast[t][1]};
+                           targ_dev_i[t].en_write_term};
     end
     // Packaged structure `i3c_targ_trx_txc_t` is defined in terms of `MaxTargets`, though only
     // `NumTargets` channels are required/valid.
