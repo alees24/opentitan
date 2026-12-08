@@ -5,5 +5,5 @@
 // Configuration of the DUT.
 =NumTargets:2
 
-// Derived configuration.
+// Derived configuration, for `TARG_STATUS.TARGETS`
 =targm1:<<-NumTargets,1,27
