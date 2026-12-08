@@ -952,7 +952,6 @@ module i3c_core
     .ibi_rvalid_i         (fifo_out[FIFO_IBITarg].rvalid),
     .ibi_rdata_i          (fifo_out[FIFO_IBITarg].rdata),
     .ibi_rempty_i         (fifo_state[FIFO_IBITarg].empty),
-    .ibi_rused_i          (fifo_state[FIFO_IBITarg].used),
 
     // Retrying of NACKed IBIs.
     .ibi_nacked_o         (targ_ibi_nacked),

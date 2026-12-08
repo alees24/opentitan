@@ -142,6 +142,18 @@ module i3c_target_ccc
   always_comb begin
     rdata_src = RData_UNDEF;  // This covers all of the `default` clauses, and is diagnostic only.
     unique case (ccc)
+      ENTDAA:  // Figure 26.
+        unique case (ccc_req_i.idx)
+          0: rdata_src = RData_PID0;
+          1: rdata_src = RData_PID1;
+          2: rdata_src = RData_PID2;
+          3: rdata_src = RData_PID3;
+          4: rdata_src = RData_PID4;
+          5: rdata_src = RData_PID5;
+          6: rdata_src = RData_BCR;
+          7: rdata_src = RData_DCR;
+          default: begin end
+        endcase
       GETMWL:  // Figure 27.
         unique case (ccc_req_i.idx)
           0: rdata_src = RData_MWL0;
@@ -388,7 +400,6 @@ module i3c_target_ccc
       // Reading from these data sources signals the end of the command.
       RData_MWL1,
       RData_IBI,
-      RData_PID5,
       RData_GETCAP4,
       RData_TGTSTAT1,
       RData_PRECR1,
@@ -410,9 +421,12 @@ module i3c_target_ccc
                           ((ccc_req_i.targ_id < NumTargets) &&
                            !reg2hw_i.targ_char[ccc_req_i.targ_id].bcr.q[2]);
 
-      // These values are read by ENTDAA too, so termination depends upon the CCC received.
+      // The PID is read by `ENTDAA` too, so termination depends upon the CCC received.
+      RData_PID5: rlast = (ccc == GETPID);
+      // Similarly for the BCR value; also read by `ENTDAA`.
       RData_BCR: rlast = (ccc == GETBCR);
-      RData_DCR: rlast = (ccc == GETDCR);
+      // DCR is the final item of read data, whether `GETDCR` or `ENTDAA` is used.
+      RData_DCR: rlast = 1'b1;
 
       // Debugging/diagnostic aid; should never occur, but terminate the Read Transfer rather than
       // stalling the bus with an unbounded response.
@@ -442,7 +456,7 @@ module i3c_target_ccc
     unique case (ccc_req_i.rsn)
       TargCRsn_TxD: begin
         // Return the read data selected/constructed above.
-        ccc_rsp_o.req_cvalid = 1'b1; //ccc_req_i.en;
+        ccc_rsp_o.req_cvalid = ccc_req_i.en;
       end
       TargCRsn_RxD:
         if (ccc_req_i.sr) begin
@@ -468,10 +482,8 @@ module i3c_target_ccc
             // - the FSM logic records in the TargCR_Status register whether it's a group address.
             ccc_rsp_o.reg_we    = ccc_req_i.en;
             ccc_rsp_o.reg_widx  = TargCR_Targets;
-            // TODO(31128): This overwrites all targets if a group address is used, even if some or
-            //              all targets are not part of the group at hand.
-            ccc_rsp_o.reg_wdata = ('b1 << ccc_req_i.targ_id) |
-                                  TargCRWidth'({NumTargets{ccc_req_i.is_group}});
+            ccc_rsp_o.reg_wdata = ccc_req_i.is_group ? ccc_req_i.targ_set
+                                                     : ('b1 << ccc_req_i.targ_id);
           end
         end else begin
           // All of the data in the CCC setup is write data; capture it in registers.
@@ -499,8 +511,7 @@ module i3c_target_ccc
             end
           endcase
         end
-      // These are single-cycle reasons, so no need to qualify with 'en'.
-      // TODO(31128): TargCRsn_Sr is currently unreachable.
+      // These are single-cycle reasons, so _no need to qualify with 'en'_.
       TargCRsn_Sr: wr_commit = ccc_req_i.sr;
       TargCRsn_P:  wr_commit = 1'b1;
       // All cases are covered above; `default` clause not logically required.
@@ -512,17 +523,18 @@ module i3c_target_ccc
   wire [NumTargets-1:0] targets = r_i[TargCR_Targets][NumTargets-1:0];
 
   // Modification of Dynamic Address.
-  // - RSTDAA, SETAASA, SETDASA, SETNEWDA.
-  // TODO(#31128): ENTDAA
+  // - ENTDAA, RSTDAA, SETAASA, SETDASA, SETNEWDA.
   assign dynaddr_valid_d_o = (ccc != RSTDAA);
   for (genvar t = 0; t < NumTargets; t++) begin : gen_dynaddr
-      assign dynaddr_de_o[t] = wr_commit & targets[t] &
-                             ((ccc inside {RSTDAA, SETDASA, SETNEWDA}) ||
-                              (ccc == SETAASA && reg2hw_i.targ_addr[t].static_addr_valid.q &&
-                               !reg2hw_i.targ_addr[t].dynamic_addr_valid.q));
+    assign dynaddr_de_o[t] = wr_commit & targets[t] &
+                           ((ccc inside {ENTDAA, RSTDAA, SETDASA, SETNEWDA}) ||
+                            (ccc == SETAASA && reg2hw_i.targ_addr[t].static_addr_valid.q &&
+                             !reg2hw_i.targ_addr[t].dynamic_addr_valid.q));
     // SETDASA and SETNEWDA carry the address in the Dynamic Address Byte, which holds the 7-bit
     // address in Bits[7:1] with Bit[0] set to 1'b0 (Figures 33 and 35).
-    assign dynaddr_d_o[t]  = (ccc == SETAASA) ? reg2hw_i.targ_addr[t].static_addr.q : wdata0[7:1];
+    assign dynaddr_d_o[t]  = (ccc == SETAASA) ? reg2hw_i.targ_addr[t].static_addr.q :
+                             (ccc == ENTDAA)  ? wdata0[6:0]  // Receives the first 7- out of 8 bits.
+                                              : wdata0[7:1];
   end
 
   // Set Maximum Write/Read/IBI Length.

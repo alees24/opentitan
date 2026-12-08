@@ -158,7 +158,6 @@ module i3c_target
   input                     ibi_rvalid_i,
   input     [DataWidth-1:0] ibi_rdata_i,
   input                     ibi_rempty_i,
-  input      [FIFODepthW:0] ibi_rused_i,
 
   // Retrying of NACKed IBIs.
   output                    ibi_nacked_o,
@@ -475,7 +474,6 @@ module i3c_target
     .rx_desc_wvalid_o     (rx_desc_wvalid_o),
     .rx_desc_wdata_o      (rx_desc_wdata_o),
     .rx_desc_wready_i     (rx_desc_wready_i),
-    .rx_desc_wused_i      (rx_desc_wused_i),
     .rx_desc_wfull_i      (rx_desc_wfull_i),
 
     // In-Band Interrupt Descriptor access.
@@ -496,7 +494,6 @@ module i3c_target
     .ibi_rvalid_i         (ibi_rvalid_i),
     .ibi_rdata_i          (ibi_rdata_i),
     .ibi_rempty_i         (ibi_rempty_i),
-    .ibi_rused_i          (ibi_rused_i),
 
     // Retrying of NACKed IBIs.
     .ibi_nacked_o         (ibi_nacked_o),
