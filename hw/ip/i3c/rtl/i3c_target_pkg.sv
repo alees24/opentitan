@@ -5,6 +5,7 @@
 // Target-side definitions.
 
 package i3c_target_pkg;
+  import i3c_consts_pkg::*;
   import i3c_pkg::*;
   import i3c_reg_pkg::*;
   import i3c_tti_pkg::*;
@@ -166,5 +167,24 @@ package i3c_target_pkg;
     // Write data (from the perspective of the Controller).
     logic      [TargDW-1:0] wdata;
   } i3c_targ_trx_rxd_t;
+
+  // A small number of the CCCs have a Defining Byte, which precedes the write data in the event
+  // of a Broadcast CCC.
+  function automatic logic ccc_has_defb(logic [7:0] ccc);
+    // Note that we need only be concerned with those CCCs that are supported by the Target;
+    // the Target transceiver logic is responsible for rejecting or ignoring CCCs/DEFBs that are not
+    // supported.
+    return ccc inside {ENTTM, RSTACTB, GETSTATUS, ENDXFER, ENDXFERB, GETMXDS, GETCAPS, RSTACT};
+  endfunction
+
+  // Indicates whether the Target supports the given Direct Common Control Command.
+  // - this is for use in deciding whether to ACK/NACK the Target/Group address, so it is not
+  //   concerned with Broadcast CCCs.
+  function automatic logic supported_direct_ccc(logic [7:0] ccc);
+    return ccc inside {ENEC, DISEC, ENTAS0, ENTAS1, ENTAS2, ENTAS3, SETDASA, SETNEWDA,
+                       SETMWL, SETMRL, GETMWL, GETMRL, GETPID, GETBCR, GETDCR, GETSTATUS, GETACCCR,
+                       ENDXFER, GETMXDS, GETCAPS, RSTACT,
+                       SETGRPA, RSTGRPA};
+  endfunction
 
 endpackage
